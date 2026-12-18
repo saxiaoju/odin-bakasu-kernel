@@ -58,8 +58,7 @@ jobs:
       - name: Merge BakaSU into kernel (Manual Hook for 5.4)
         run: |
           chmod +x scripts/merge_bakasu.sh
-          HOOK_MODE=manual LOCALVERSION="-inkypen-v2" \
-            ./scripts/merge_bakasu.sh kernel BakaSU
+          HOOK_MODE=manual ./scripts/merge_bakasu.sh kernel BakaSU
 
       - name: Build kernel (Image.gz)
         run: |
@@ -68,6 +67,9 @@ jobs:
           # pure LLVM build: no CROSS_COMPILE, avoids kconfig looking for missing aarch64-linux-gnu-gcc
           export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
           export CC=clang
+          # Prefer the source tree's own odin_defconfig: it is byte-identical to the
+          # device's /proc/config.gz, including CONFIG_LOCALVERSION, so the vendor
+          # modules' vermagic AND modversion CRCs match.
           DEF=""
           for d in odin_defconfig gki_defconfig vendor/odin_defconfig; do
             if [ -f "arch/arm64/configs/$d" ]; then DEF="$d"; break; fi
@@ -122,3 +124,4 @@ jobs:
             AnyKernel3-BakaSU-odin.zip
             build.log
           if-no-files-found: error
+#MARK_TESTassert raw[:2]
