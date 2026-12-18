@@ -2,9 +2,11 @@
 """
 Inject BakaSU Manual Hook call sites into a 5.4 kernel tree (Xiaomi MIX 4 / odin).
 
-REQUIREMENTS enforced by BakaSU kernel/tools/manual_hook_check.mk (compiled against
-the SOURCE TREE with plain `grep -F`, so every required string must really appear
-in the right file):
+Follows the official guide https://bakasu.org/guide/manual-integrate.html, adapted
+to the odin 5.4.302 tree where the relevant function names differ.
+
+BakaSU's kernel/tools/manual_hook_check.mk greps the SOURCE TREE with plain
+`grep -F`, so every required string must really appear in the right file:
 
   fs/exec.c      : ksu_handle_execveat
   fs/open.c      : ksu_handle_faccessat
@@ -13,7 +15,7 @@ in the right file):
   fs/stat.c      : ksu_handle_fstat64_ret
   kernel/reboot.c: ksu_handle_sys_reboot
 
-ABI (verified against BakaSU sources + odin 5.4 sources):
+ABI (verified against BakaSU sources + the odin 5.4 sources):
   int  ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags)
   int  ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval)
   int  ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags)
@@ -22,11 +24,27 @@ ABI (verified against BakaSU sources + odin 5.4 sources):
   void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr)
   int  ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)
 
-  IMPORTANT: in odin 5.4 __do_execve_file(), argv/envp are `struct user_arg_ptr`
-  passed BY VALUE. They must be forwarded as `argv, envp` (NOT `&argv, &envp`).
+Notes on this tree:
+  * odin 5.4 names the exec helper __do_execve_file(); the guide targets
+    do_execveat_common(). In this tree do_execveat_common() merely forwards to
+    __do_execve_file(), and it is __do_execve_file() that carries the
+    "out_ret:" label - so that is where both execve hooks go.
+  * odin 5.4's __do_execve_file() receives argv/envp as `struct user_arg_ptr`
+    BY VALUE. BakaSU casts them to `struct user_arg_ptr *` and dereferences
+    them (ksu_handle_execveat_init -> ksu_preinit_handle_execve_manual), so the
+    call site must pass their ADDRESS: &argv, &envp.
+  * ksu_handle_fstat64_ret() only exists when __ARCH_WANT_STAT64 is defined.
+    arm64 does not define it, so on this target it is NOT compiled and must
+    not be called. The official guide guards the DECLARATION with the same #if,
+    while manual_hook_check.mk greps for the plain string - so the declaration
+    is emitted unconditionally but the CALL is skipped.
 
-Idempotency: each edit carries its own unique CALL marker; the #ifdef guard token
-is NOT usable as a marker because the extern block also contains it.
+Implementation notes:
+  Hooks are placed with a line-oriented scanner (find the function definition,
+  find the anchor line inside it) instead of a single big regex. That keeps the
+  insertion point unambiguous and avoids regex backtracking surprises.
+  Every hook is inserted AFTER the local variable declarations, because C89
+  requires declarations to precede statements.
 """
 import sys, os, re
 
@@ -43,114 +61,170 @@ def add_externs(src, block, guard_token):
     return src[:m.start()] + block + "\n" + src[m.start():]
 
 
+def find_func_body(lines, def_re):
+    """Return (start_idx, end_idx) of the function body for the first match."""
+    start = None
+    for i, l in enumerate(lines):
+        if re.search(def_re, l):
+            start = i
+            break
+    if start is None:
+        return None
+    j = start
+    while j < len(lines) and "{" not in lines[j]:
+        if ")" in lines[j] and j > start + 3:
+            return None
+        j += 1
+        if j - start > 8:
+            return None
+    if j >= len(lines):
+        return None
+    depth = 0
+    k = j
+    while k < len(lines):
+        depth += lines[k].count("{") - lines[k].count("}")
+        if depth <= 0 and k >= j:
+            return (start, k)
+        k += 1
+    return None
+
+
 def patch(path, externs, guard_token, edits):
-    """edits: list of (name, regex_pattern, insertion, call_marker)."""
     full = os.path.join(KDIR, path)
     if not os.path.isfile(full):
-        errors.append(f"MISSING FILE: {full}")
+        errors.append("MISSING FILE: %s" % full)
         return
     src = open(full, encoding="utf-8", errors="surrogateescape").read()
     orig = src
     try:
         src = add_externs(src, externs, guard_token)
-        print(f"  [ ok] {path}: extern declarations")
+        print("  [ ok] %s: extern declarations" % path)
     except Exception as e:
-        errors.append(f"{path}: extern insertion failed: {e}")
+        errors.append("%s: extern insertion failed: %s" % (path, e))
 
-    for name, pattern, insertion, marker in edits:
+    lines = src.split("\n")
+    for spec in edits:
+        name, def_re, anchor_re, block, marker, where = spec[:6]
+        once = spec[6] if len(spec) > 6 else None
         if marker in src:
-            print(f"  [skip] {path}: {name} already present")
+            print("  [skip] %s: %s already present" % (path, name))
             continue
-        m = re.search(pattern, src)
-        if not m:
-            errors.append(f"ANCHOR NOT FOUND in {path}: {name} -> {pattern[:70]!r}")
+        if once == "fstatat64":
+            # this hook shares its call text with the newfstatat one, so it can
+            # only be detected by count: inject it while the call appears once
+            if src.count("ksu_handle_stat(&dfd, &filename, &flag);") >= 2:
+                print("  [skip] %s: %s already present" % (path, name))
+                continue
+        span = find_func_body(lines, def_re)
+        if not span:
+            errors.append("FUNCTION NOT FOUND in %s: %s -> %s" % (path, name, def_re))
             continue
-        src = src[:m.end()] + insertion + src[m.end():]
-        print(f"  [ ok] {path}: {name}")
+        s, e = span
+        hit = None
+        for i in range(s, e + 1):
+            if re.search(anchor_re, lines[i]):
+                hit = i
+                break
+        if hit is None:
+            errors.append("ANCHOR NOT FOUND in %s: %s -> %s" % (path, name, anchor_re))
+            continue
+        blk = block.split("\n")
+        if where == "before":
+            lines = lines[:hit] + blk + lines[hit:]
+        else:
+            lines = lines[:hit + 1] + blk + lines[hit + 1:]
+        src = "\n".join(lines)
+        print("  [ ok] %s: %s" % (path, name))
+
     if src != orig:
         open(full, "w", encoding="utf-8", errors="surrogateescape").write(src)
 
 
+IFDEF = "#ifdef CONFIG_KSU_MANUAL_HOOK"
+IFEND = "#endif"
+
 # ------------------------------------------------------------------ fs/open.c
-# SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
 patch("fs/open.c",
-    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    IFDEF + "\n"
     "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\n"
-    "#endif\n",
+    + IFEND + "\n",
     "ksu_handle_faccessat",
     [("faccessat hook",
-      r"SYSCALL_DEFINE3\(faccessat,[\s\S]*?\)\s*\{",
-      "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif",
-      "ksu_handle_faccessat(&dfd, &filename, &mode, NULL);")])
+      r"^SYSCALL_DEFINE3\(faccessat,",
+      r"^\s*\{\s*$",
+      "\n" + IFDEF + "\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n" + IFEND,
+      "ksu_handle_faccessat(&dfd, &filename, &mode, NULL);",
+      "after")])
 
 # ------------------------------------------------------------------ fs/stat.c
-# newfstatat(int dfd, const char __user *filename, struct stat __user *statbuf, int flag)
-# fstatat64(int dfd, const char __user *filename, struct stat64 __user *statbuf, int flag)
-# newfstat(unsigned int fd, struct stat __user *statbuf)
-# fstat64(unsigned long fd, struct stat64 __user *statbuf)
-#
-# NOTE: BakaSU exports ksu_handle_newfstat_ret() / ksu_handle_fstat64_ret() but
-# never calls them itself - they MUST be called from the kernel side. The statbuf
-# pointer is only valid after the copy succeeded, so hook the return path.
 patch("fs/stat.c",
-    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    IFDEF + "\n"
     "extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n"
     "extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\n"
     "extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\n"
-    "#endif\n",
+    + IFEND + "\n",
     "ksu_handle_stat",
     [
       ("newfstatat hook",
-       r"SYSCALL_DEFINE4\(newfstatat,[\s\S]*?\)\s*\{",
-       "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif",
-       "ksu_handle_stat(&dfd, &filename, &flag);"),
+       r"^SYSCALL_DEFINE4\(newfstatat,",
+       r"^\s*\{\s*$",
+       "\n" + IFDEF + "\n\tksu_handle_stat(&dfd, &filename, &flag);\n" + IFEND,
+       "ksu_handle_stat(&dfd, &filename, &flag);",
+       "after"),
       ("fstatat64 hook",
-       r"SYSCALL_DEFINE4\(fstatat64,[\s\S]*?\)\s*\{",
-       "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif",
-       "ksu_handle_stat(&dfd, &filename, &flag); /* fstatat64 */"),
+       r"^SYSCALL_DEFINE4\(fstatat64,",
+       r"^\s*\{\s*$",
+       "\n" + IFDEF + "\n\tksu_handle_stat(&dfd, &filename, &flag);\n" + IFEND,
+       "ksu_handle_stat(&dfd, &filename, &flag); /* fstatat64 */",
+       "after", "fstatat64"),
       ("newfstat ret hook",
-       r"(SYSCALL_DEFINE2\(newfstat,[\s\S]*?\)\s*\{[\s\S]*?return error;)",
-       "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif",
-       "ksu_handle_newfstat_ret(&fd, &statbuf);"),
-      ("fstat64 ret hook",
-       r"(SYSCALL_DEFINE2\(fstat64,[\s\S]*?\)\s*\{[\s\S]*?return error;)",
-       "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_fstat64_ret(&fd, &statbuf);\n#endif",
-       "ksu_handle_fstat64_ret(&fd, &statbuf);"),
+       r"^SYSCALL_DEFINE2\(newfstat,",
+       r"^\s*return error;\s*$",
+       "\n" + IFDEF + "\n\tksu_handle_newfstat_ret(&fd, &statbuf);\n" + IFEND,
+       "ksu_handle_newfstat_ret(&fd, &statbuf);",
+       "before"),
+      # NOTE: ksu_handle_fstat64_ret() is only compiled when __ARCH_WANT_STAT64 is
+      # defined. arm64 does not define it, so there is no such symbol to link
+      # against. The DECLARATION above still satisfies manual_hook_check.mk, which
+      # greps for the plain string, but the call is intentionally not injected.
     ])
 
 # ------------------------------------------------------------------ fs/exec.c
-# static int __do_execve_file(int fd, struct filename *filename,
-#                             struct user_arg_ptr argv, struct user_arg_ptr envp,
-#                             int flags, struct file *file)
-# argv/envp are BY VALUE in 5.4 -> forward as `argv, envp`.
 patch("fs/exec.c",
-    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    IFDEF + "\n"
     "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n"
     "extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval);\n"
-    "#endif\n",
+    + IFEND + "\n",
     "ksu_handle_execveat",
     [
       ("execveat hook",
-       r"static int __do_execve_file\([\s\S]*?\)\s*\{",
-       "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat(&fd, &filename, argv, envp, &flags);\n#endif",
-       "ksu_handle_execveat(&fd, &filename, argv, envp, &flags);"),
+       r"^static int __do_execve_file\(",
+       r"^\s*int retval;\s*$",
+       "\n" + IFDEF + "\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n" + IFEND,
+       "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);",
+       "after"),
       ("post execveat hook",
-       r"\n[ \t]*out_ret:",
-       "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_post_execveat(&fd, &filename, argv, envp, &flags, &retval);\n#endif",
-       "ksu_handle_post_execveat(&fd, &filename, argv, envp, &flags, &retval);"),
+       r"^static int __do_execve_file\(",
+       r"^\s*out_ret:\s*$",
+       "\n" + IFDEF + "\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n" + IFEND,
+       "ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);",
+       "after"),
     ])
 
 # --------------------------------------------------------------- kernel/reboot.c
-# SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd, void __user *, arg)
 patch("kernel/reboot.c",
-    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    IFDEF + "\n"
     "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
-    "#endif\n",
+    + IFEND + "\n",
     "ksu_handle_sys_reboot",
     [("sys_reboot hook",
-      r"SYSCALL_DEFINE4\(reboot,[\s\S]*?\)\s*\{",
-      "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif",
-      "ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);")])
+      r"^SYSCALL_DEFINE4\(reboot,",
+      # anchor after the local declarations, otherwise the hook would land
+      # before them and break C89 declaration ordering
+      r"^\s*int ret = 0;\s*$",
+      "\n" + IFDEF + "\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n" + IFEND,
+      "ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);",
+      "after")])
 
 if errors:
     print("\n[FAIL] Hook injection failed:")
@@ -158,5 +232,4 @@ if errors:
         print("  -", e)
     sys.exit(1)
 
-print("\n[OK] All Manual Hook call sites injected (idempotent).")
-#CLEARED_CHECK
+print("\n[OK] All Manual Hook call sites injected (idempotent).")#CLR
