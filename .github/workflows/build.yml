@@ -1,0 +1,124 @@
+name: Build BakaSU kernel for odin (MIX4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'odin(MIX4) 5.4.302 kernel source (Inkypen79, matches vendor vermagic)'
+        required: false
+        default: 'https://github.com/Inkypen79/kernel_xiaomi_odin.git'
+        type: string
+      kernel_branch:
+        description: 'kernel source branch'
+        required: false
+        default: 'lineage-24.0'
+        type: string
+      bakasu_ref:
+        description: 'BakaSU version (main or tag)'
+        required: false
+        default: 'main'
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            bc bison flex libelf-dev libssl-dev liblz4-tool \
+            zstd xz-utils cpio gzip python3 git curl wget \
+            binutils-aarch64-linux-gnu device-tree-compiler
+
+      - name: Clone kernel source
+        run: |
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            "${{ inputs.kernel_repo }}" kernel
+          echo "KERNEL_VERSION:"
+          head -n 6 kernel/Makefile
+
+      - name: Clone BakaSU
+        run: |
+          git clone --depth=1 -b "${{ inputs.bakasu_ref }}" \
+            https://github.com/Baka-SU/BakaSU.git BakaSU
+          echo "BAKASU ref: ${{ inputs.bakasu_ref }}"
+
+      - name: Setup AOSP clang 18
+        run: |
+          mkdir -p clang
+          curl -sL --retry 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r522817.tar.gz" \
+            | tar -xz -C clang
+          ./clang/bin/clang --version
+
+      - name: Merge BakaSU into kernel (Manual Hook for 5.4)
+        run: |
+          chmod +x scripts/merge_bakasu.sh
+          HOOK_MODE=manual LOCALVERSION="-inkypen-v2" \
+            ./scripts/merge_bakasu.sh kernel BakaSU
+
+      - name: Build kernel (Image.gz)
+        run: |
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+          export CROSS_COMPILE=$GITHUB_WORKSPACE/clang/bin/aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/clang/bin/arm-linux-gnueabi-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CC=$GITHUB_WORKSPACE/clang/bin/clang
+          export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
+          DEF=""
+          for d in odin_defconfig gki_defconfig vendor/odin_defconfig; do
+            if [ -f "arch/arm64/configs/$d" ]; then DEF="$d"; break; fi
+          done
+          if [ -z "$DEF" ] && [ -f "$GITHUB_WORKSPACE/odin_defconfig" ]; then
+            cp -f "$GITHUB_WORKSPACE/odin_defconfig" arch/arm64/configs/odin_defconfig
+            DEF="odin_defconfig"
+          fi
+          [ -n "$DEF" ] || { echo "No defconfig found"; exit 1; }
+          echo "Using $DEF"
+          make O=out $DEF
+          make -j$(nproc) O=out \
+            CC="$CC" CLANG_TRIPLE="$CLANG_TRIPLE" \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            CROSS_COMPILE_ARM32="$CROSS_COMPILE_ARM32" \
+            LLVM=1 LLVM_IAS=1 \
+            Image.gz 2>&1 | tee ../build.log
+          ls -lh out/arch/arm64/boot/Image.gz
+
+      - name: Package AnyKernel3-style flashable zip
+        run: |
+          chmod +x scripts/repack_boot.sh
+          ./scripts/repack_boot.sh \
+            kernel/out/arch/arm64/boot/Image.gz \
+            AnyKernel3-BakaSU-odin.zip \
+            odin
+
+      - name: Verify kernel image
+        run: |
+          python3 - <<'PY'
+          import gzip,struct
+          f='kernel/out/arch/arm64/boot/Image.gz'
+          d=open(f,'rb').read()
+          raw=gzip.decompress(d)
+          print('Image.gz  :',len(d),'bytes')
+          print('Image raw :',len(raw),'bytes (',round(len(raw)/1048576,1),'MB )')
+          print('kernel magic @0x38:', raw[0x38:0x3c])
+          LIMIT=40120832
+          if len(raw) < LIMIT:
+              print('[OK] kernel fits in 38.3MB region, slack=',LIMIT-len(raw))
+          else:
+              print('[WARN] kernel',len(raw),'>= region',LIMIT,'- adjust KOFFSET/dd range if flashing')
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-BakaSU-odin
+          path: |
+            AnyKernel3-BakaSU-odin.zip
+            build.log
+          if-no-files-found: error
