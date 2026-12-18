@@ -79,33 +79,39 @@ jobs:
           [ -n "$DEF" ] || { echo "No defconfig found"; exit 1; }
           echo "Using $DEF"
           make O=out LLVM=1 LLVM_IAS=1 $DEF
+          # GKI 5.4: dtb lives in dtbo/vendor_boot, boot has no dtb -> build raw Image
           make -j$(nproc) O=out LLVM=1 LLVM_IAS=1 CC=clang \
-            Image.gz 2>&1 | tee ../build.log
-          ls -lh out/arch/arm64/boot/Image.gz
+            Image Image.gz 2>&1 | tee ../build.log
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
 
       - name: Package AnyKernel3-style flashable zip
         run: |
           chmod +x scripts/repack_boot.sh
+          # CRITICAL: the odin boot kernel region holds an UNCOMPRESSED raw Image
+          # (factory @4096 = ARM64 instructions, +0x38 = ARMd magic).
+          # We must package the raw Image, NOT Image.gz, otherwise the bootloader
+          # would execute gzip bytes as raw kernel code and fail to boot.
           ./scripts/repack_boot.sh \
-            kernel/out/arch/arm64/boot/Image.gz \
+            kernel/out/arch/arm64/boot/Image \
             AnyKernel3-BakaSU-odin.zip \
             odin
 
       - name: Verify kernel image
         run: |
           python3 - <<'PY'
-          import gzip,struct
-          f='kernel/out/arch/arm64/boot/Image.gz'
-          d=open(f,'rb').read()
-          raw=gzip.decompress(d)
-          print('Image.gz  :',len(d),'bytes')
+          f='kernel/out/arch/arm64/boot/Image'
+          raw=open(f,'rb').read()
           print('Image raw :',len(raw),'bytes (',round(len(raw)/1048576,1),'MB )')
-          print('kernel magic @0x38:', raw[0x38:0x3c])
+          # Linux arm64 kernel magic at offset 0x38: 0x644d5241 "ARM\x64"
+          magic=raw[0x38:0x3c]
+          print('kernel magic @0x38:', magic)
+          assert magic==b'ARMd', 'not a raw arm64 kernel image'
+          assert raw[:2]!=b'\x1f\x8b', 'kernel is gzip-compressed, must be raw'
           LIMIT=40120832
           if len(raw) < LIMIT:
               print('[OK] kernel fits in 38.3MB region, slack=',LIMIT-len(raw))
           else:
-              print('[WARN] kernel',len(raw),'>= region',LIMIT,'- adjust KOFFSET/dd range if flashing')
+              print('[WARN] kernel',len(raw),'>= region',LIMIT,'- adjust if flashing')
           PY
 
       - name: Upload artifact
